@@ -14,8 +14,8 @@ export interface Config {
     apiUrl: string;
     /** Cron 表达式,定时任务执行时间 */
     cronTime: string;
-    /** 推送的QQ群号 */
-    groupId: string;
+    /** 推送的QQ群号列表 */
+    groupIds: string[];
 }
 export declare const schema: Schema<Config>;
 export declare function apply(ctx: Context, config: Config): void;

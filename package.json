@@ -1,7 +1,7 @@
 {
   "name": "koishi-plugin-weekly-epic-freegame",
-  "description": "通过Github 60sAPI获取每周免费游戏，可以自定义api、通知时间",
-  "version": "1.0.3",
+  "description": "通过Github 60sAPI获取每周免费游戏，并推送到指定q群，可以自定义api、通知时间",
+  "version": "1.0.6",
   "contributors": [
     "xxmod <xxmod@qq.com>"
   ],
@@ -12,6 +12,10 @@
     "dist"
   ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xxmod/koishi-plugin-weekly-epic-freegame.git"
+  },
   "keywords": [
     "chatbot",
     "koishi",

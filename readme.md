@@ -4,12 +4,13 @@
 
 ![npm](https://img.shields.io/npm/v/koishi-plugin-weekly-epic-freegame?style=flat-square) ![https://github.com/xxmod/koishi-plugin-weekly-epic-freegame](https://img.shields.io/github/last-commit/xxmod/koishi-plugin-weekly-epic-freegame)
 
-配置好60sapi的地址，推送时间的crontab格式与推送q群号即可实现自动推送周免游戏
+配置好60sapi的地址，推送时间的crontab格式与推送q群号即可实现自动推送周免游戏。群号配置支持列表，可同时推送多个QQ群。
 
 需要koishi-plugin-puppeteer与koishi-plugin-cron依赖
 
 
 #### 更新日志
+1.0.5 更新了限免时间的显示
 
 1.0.3 更新readme
 

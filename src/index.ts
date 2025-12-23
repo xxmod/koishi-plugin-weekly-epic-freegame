@@ -21,14 +21,14 @@ export interface Config {
   apiUrl: string;
   /** Cron 表达式,定时任务执行时间 */
   cronTime: string;
-  /** 推送的QQ群号 */
-  groupId: string;
+  /** 推送的QQ群号列表 */
+  groupIds: string[];
 }
 
 export const schema: Schema<Config> = Schema.object({
-  apiUrl: Schema.string().description('Epic 免费游戏 API 地址，60sapi官方提供的api地址为https://60s.123213.xyz/v2/epic').required(),
+  apiUrl: Schema.string().description('Epic 免费游戏 API 地址，60sapi官方提供的api地址为https://60s.viki.moe/v2/epic').required(),
   cronTime: Schema.string().description('每日任务执行时间,Crontab 表达式').required(),
-  groupId: Schema.string().description('接收推送的QQ群号').required(),
+  groupIds: Schema.array(Schema.string().description('QQ群号')).description('接收推送的QQ群号列表').required(),
 }).description('Epic 每周免费游戏推送插件配置');
 
 function escapeHtml(text: string): string {
@@ -40,6 +40,7 @@ function escapeHtml(text: string): string {
 
 export function apply(ctx: Context, config: Config) {
   const logger = ctx.logger('epic-weekly-free');
+  const targetGroups = Array.isArray(config.groupIds) ? [...new Set(config.groupIds.filter(Boolean))] : [];
   if (!config.apiUrl) {
     logger.warn('未配置 API 地址，Epic 免费游戏插件未启用。');
     return;
@@ -53,11 +54,13 @@ export function apply(ctx: Context, config: Config) {
       const gameTitle = escapeHtml(item.title || '');
       const gameDesc = escapeHtml(item.description || '');
       const cover = item.cover || '';
+      const freeTime = `限免时间：${item.free_start} 到 ${item.free_end}`;
       return `
         <div class="item">
           <img class="cover" src="${cover}" alt="封面" />
           <div class="info">
             <h2 class="title">${gameTitle}</h2>
+            <h3 class="free-time">${freeTime}</h3>
             <p class="desc">${gameDesc}</p>
           </div>
         </div>`;
@@ -72,6 +75,7 @@ export function apply(ctx: Context, config: Config) {
   .cover { width: 150px; height: auto; margin-right: 10px; }
   .info { flex: 1; }
   .title { font-size: 18px; margin: 0 0 5px; }
+  .free-time { font-size: 14px; margin: 5px 0; font-weight: bold; color: #555; }
   .desc { font-size: 14px; margin: 0; }
 </style>
 </head>
@@ -117,16 +121,20 @@ export function apply(ctx: Context, config: Config) {
     if (session) {
       await session.send(imageNow);
       await session.send(imageUpcoming);
-    } else if (config.groupId) {
+    } else if (targetGroups.length) {
       // 推送到指定 QQ 群
       for (const bot of ctx.bots) {
         try {
-          await bot.sendMessage(config.groupId, imageNow);
-          await bot.sendMessage(config.groupId, imageUpcoming);
+          for (const groupId of targetGroups) {
+            await bot.sendMessage(groupId, imageNow);
+            await bot.sendMessage(groupId, imageUpcoming);
+          }
         } catch (err) {
           logger.error('发送图片消息失败:', err);
         }
       }
+    } else {
+      logger.info('未配置推送群号，跳过推送。');
     }
   }
 
@@ -148,7 +156,7 @@ export function apply(ctx: Context, config: Config) {
     });
 
   // 定时任务
-  if (!config.cronTime || !config.groupId) {
+  if (!config.cronTime || targetGroups.length === 0) {
     logger.info('未配置执行时间或群号，定时推送未启用，但指令功能可用。');
     return;
   }
