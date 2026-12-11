@@ -31,11 +31,17 @@ export const schema: Schema<Config> = Schema.object({
   groupIds: Schema.array(Schema.string().description('QQ群号')).description('接收推送的QQ群号列表').required(),
 }).description('Epic 每周免费游戏推送插件配置');
 
-function escapeHtml(text: string): string {
-  return text
+function escapeHtml(text: unknown): string {
+  return String(text ?? '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function formatFreeTime(timeStr?: string): string {
+  return timeStr ? String(timeStr).replace(/:00$/, '') : '';
 }
 
 export function apply(ctx: Context, config: Config) {
@@ -48,40 +54,67 @@ export function apply(ctx: Context, config: Config) {
   // 缓存文件路径，用于保存上一次拉取的数据
   const cachePath = path.resolve(process.cwd(), 'epic_free_cache.json');
 
-  // 构建 HTML 模板函数
-  function buildHtml(title: string, items: any[]): string {
-    const itemsHtml = items.map(item => {
-      const gameTitle = escapeHtml(item.title || '');
-      const gameDesc = escapeHtml(item.description || '');
-      const cover = item.cover || '';
-      const freeTime = `限免时间：${item.free_start} 到 ${item.free_end}`;
-      return `
+  // 构建合并后的 HTML 模板函数
+  function buildHtml(nowFree: any[], upcoming: any[]): string {
+    function renderSection(title: string, items: any[], barClass: string): string {
+      if (!items.length) return '';
+      const itemsHtml = items.map(item => {
+        const gameTitle = escapeHtml(item.title || '');
+        const gameDesc = escapeHtml(item.description || '');
+        const cover = escapeHtml(item.cover || '');
+        const freeStart = escapeHtml(formatFreeTime(item.free_start));
+        const freeEnd = escapeHtml(formatFreeTime(item.free_end));
+        const freeTimeText = freeStart && freeEnd
+          ? `限免时间：${freeStart} ~ ${freeEnd}`
+          : freeStart || freeEnd
+            ? `限免时间：${freeStart || freeEnd}`
+            : '';
+        return `
         <div class="item">
-          <img class="cover" src="${cover}" alt="封面" />
+          <div class="cover-wrap">${cover ? `<img class="cover" src="${cover}" alt="${gameTitle}" />` : ''}</div>
           <div class="info">
             <h2 class="title">${gameTitle}</h2>
-            <h3 class="free-time">${freeTime}</h3>
-            <p class="desc">${gameDesc}</p>
+            ${freeTimeText ? `<p class="free-time">${freeTimeText}</p>` : ''}
+            ${gameDesc ? `<p class="desc">${gameDesc}</p>` : ''}
           </div>
         </div>`;
-    }).join('\n');
+      }).join('\n');
+      return `
+      <section class="section">
+        <h1 class="section-title"><span class="section-bar ${barClass}"></span>${escapeHtml(title)}</h1>
+        ${itemsHtml}
+      </section>`;
+    }
+
+    const sectionsHtml = [
+      renderSection('现在免费游戏', nowFree, 'bar-now'),
+      renderSection('即将免费游戏', upcoming, 'bar-upcoming'),
+    ].filter(Boolean).join('\n');
+
     return `<!DOCTYPE html>
 <html>
 <head><meta charset="utf-8">
 <style>
-  body { margin: 0; padding: 20px; font-family: "Microsoft YaHei", sans-serif; background: #fff; color: #000; }
-  h1 { font-size: 24px; margin: 10px 0; }
-  .item { display: flex; align-items: flex-start; margin: 10px 0; padding: 10px; border-bottom: 1px solid #ccc; }
-  .cover { width: 150px; height: auto; margin-right: 10px; }
-  .info { flex: 1; }
-  .title { font-size: 18px; margin: 0 0 5px; }
-  .free-time { font-size: 14px; margin: 5px 0; font-weight: bold; color: #555; }
-  .desc { font-size: 14px; margin: 0; }
+  *, *::before, *::after { box-sizing: border-box; }
+  html { width: fit-content; height: fit-content; margin: 0; padding: 0; background: #ffffff; }
+  body { width: 720px; margin: 0; padding: 16px 20px; background: #ffffff; color: #111827; font-family: "Microsoft YaHei", "PingFang SC", sans-serif; }
+  .section + .section { margin-top: 20px; }
+  .section-title { display: flex; align-items: center; gap: 10px; margin: 0; padding-bottom: 8px; border-bottom: 1px solid #e5e7eb; font-size: 18px; font-weight: 700; line-height: 1.3; color: #111827; }
+  .section-bar { width: 4px; height: 18px; border-radius: 2px; flex-shrink: 0; }
+  .bar-now { background: #16a34a; }
+  .bar-upcoming { background: #d97706; }
+  .item { display: flex; align-items: flex-start; gap: 16px; padding: 12px 0; border-bottom: 1px solid #f0f2f5; }
+  .section .item:last-child { border-bottom: none; padding-bottom: 0; }
+  .cover-wrap { flex: 0 0 202px; width: 202px; height: 114px; border-radius: 6px; overflow: hidden; background: #f3f4f6; }
+  .cover { display: block; width: 100%; height: 100%; object-fit: cover; }
+  .info { flex: 1; min-width: 0; }
+  .title { margin: 0 0 5px; font-size: 17px; font-weight: 700; line-height: 22px; color: #111827; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .free-time { margin: 0 0 6px; font-size: 13px; font-weight: 500; line-height: 18px; color: #57606a; }
+  .desc { margin: 0; font-size: 14px; line-height: 21px; max-height: 63px; color: #374151; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 </style>
 </head>
 <body>
-  <h1>${title}</h1>
-  ${itemsHtml}
+  ${sectionsHtml}
 </body>
 </html>`;
   }
@@ -109,25 +142,24 @@ export function apply(ctx: Context, config: Config) {
     const nowFree = games.filter(item => item.is_free_now);
     const upcoming = games.filter(item => !item.is_free_now);
 
-    // 生成两个分类的 HTML
-    const htmlNow = buildHtml('现在免费游戏', nowFree);
-    const htmlUpcoming = buildHtml('即将免费游戏', upcoming);
+    if (nowFree.length === 0 && upcoming.length === 0) {
+      logger.info('未获取到任何有效游戏数据');
+      return;
+    }
 
-    // 使用 puppeteer 渲染成图片
-    const imageNow = await ctx.puppeteer.render(htmlNow);
-    const imageUpcoming = await ctx.puppeteer.render(htmlUpcoming);
+    // 生成合并后的 HTML 并使用 puppeteer 渲染成单张图片
+    const html = buildHtml(nowFree, upcoming);
+    const image = await ctx.puppeteer.render(html);
 
     // 如果有 session，直接回复；否则推送到配置的群
     if (session) {
-      await session.send(imageNow);
-      await session.send(imageUpcoming);
+      await session.send(image);
     } else if (targetGroups.length) {
       // 推送到指定 QQ 群
       for (const bot of ctx.bots) {
         try {
           for (const groupId of targetGroups) {
-            await bot.sendMessage(groupId, imageNow);
-            await bot.sendMessage(groupId, imageUpcoming);
+            await bot.sendMessage(groupId, image);
           }
         } catch (err) {
           logger.error('发送图片消息失败:', err);
