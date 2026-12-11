@@ -18,6 +18,12 @@ export interface Config {
     groupIds: string[];
     /** 是否发送免费游戏一键领取链接 */
     sendClaimLink?: boolean;
+    /** 是否启用内置短链服务 */
+    shortLinkEnabled?: boolean;
+    /** 短链服务监听端口 */
+    shortLinkPort?: number;
+    /** 短链对外访问基础地址（如 https://s.example.com 或 http://公网IP:38080） */
+    shortLinkBaseUrl?: string;
 }
 export declare const schema: Schema<Config>;
 export declare function apply(ctx: Context, config: Config): void;

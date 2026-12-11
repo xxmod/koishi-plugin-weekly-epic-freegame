@@ -10,7 +10,9 @@ declare module 'koishi' {
 }
 
 import axios from 'axios';
+import * as crypto from 'crypto';
 import * as fs from 'fs';
+import * as http from 'http';
 import * as path from 'path';
 
 export const name = 'koishi-plugin-weekly-epic-freegame';
@@ -18,6 +20,15 @@ export const using = ['cron', 'puppeteer'] as const;
 
 const EPIC_PROMOTIONS_API = 'https://store-site-backend-static-ipv4.ak.epicgames.com/freeGamesPromotions?locale=zh-CN&country=CN&allowCountries=CN';
 const EPIC_STORE_CLIENT_ID = '875a3b57d3a640a6b7f9b4e883463ab4';
+const DEFAULT_SHORT_LINK_PORT = 38080;
+const SHORT_LINK_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+
+interface ShortLinkRecord {
+  url: string;
+  createdAt: number;
+}
+
+type ShortLinkStoreData = Record<string, ShortLinkRecord>;
 
 export interface Config {
   /** Epic 免费游戏 API 地址 */
@@ -28,6 +39,12 @@ export interface Config {
   groupIds: string[];
   /** 是否发送免费游戏一键领取链接 */
   sendClaimLink?: boolean;
+  /** 是否启用内置短链服务 */
+  shortLinkEnabled?: boolean;
+  /** 短链服务监听端口 */
+  shortLinkPort?: number;
+  /** 短链对外访问基础地址（如 https://s.example.com 或 http://公网IP:38080） */
+  shortLinkBaseUrl?: string;
 }
 
 export const schema: Schema<Config> = Schema.object({
@@ -37,6 +54,18 @@ export const schema: Schema<Config> = Schema.object({
   sendClaimLink: Schema.boolean()
     .default(false)
     .description('是否在发送图片后额外发送现在免费游戏的一键领取链接（需请求 Epic 官方接口获取 namespace，失败时降级为商店页链接）'),
+  shortLinkEnabled: Schema.boolean()
+    .default(false)
+    .description('是否启用内置短链服务（监听本地端口，将发送的领取链接转换为 6 位纯数字短链）'),
+  shortLinkPort: Schema.number()
+    .min(1)
+    .max(65535)
+    .step(1)
+    .default(DEFAULT_SHORT_LINK_PORT)
+    .description('内置短链服务监听端口（仅开启短链服务时生效）'),
+  shortLinkBaseUrl: Schema.string()
+    .default('')
+    .description('短链对外访问基础地址，如 https://s.example.com 或 http://公网IP:38080（留空则降级发送原始链接）'),
 }).description('Epic 每周免费游戏推送插件配置');
 
 function escapeHtml(text: unknown): string {
@@ -58,9 +87,51 @@ function isValidHttpUrl(url: unknown): url is string {
   return /^https?:\/\//i.test(trimmed) && !trimmed.endsWith('/[]');
 }
 
-function buildClaimLinkMessage(nowFree: any[], namespaceMap: Map<string, string>): string | null {
+function normalizeBaseUrl(raw?: string): { baseUrl: string; basePath: string } | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    const basePath = parsed.pathname.replace(/\/+$/, '');
+    return {
+      baseUrl: `${parsed.origin}${basePath}`,
+      basePath,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function extractNumericCode(reqUrl: string | undefined, basePath: string): string | null {
+  if (!reqUrl) return null;
+  let pathname = '';
+  try {
+    pathname = new URL(reqUrl, 'http://localhost').pathname;
+  } catch {
+    return null;
+  }
+  const cleanPath = pathname.replace(/\/+$/, '') || '/';
+  const rootMatch = cleanPath.match(/^\/(\d{6})$/);
+  if (rootMatch) return rootMatch[1];
+
+  if (basePath && cleanPath.startsWith(`${basePath}/`)) {
+    const stripped = cleanPath.slice(basePath.length);
+    const prefixedMatch = stripped.match(/^\/(\d{6})$/);
+    if (prefixedMatch) return prefixedMatch[1];
+  }
+  return null;
+}
+
+function buildClaimLinkMessage(
+  nowFree: any[],
+  namespaceMap: Map<string, string>,
+  shortenUrl?: (url: string) => string,
+): string | null {
   if (!nowFree.length) return null;
 
+  const formatUrl = shortenUrl ?? ((url: string) => url);
   const matched: Array<{ title: string; id: string; namespace: string }> = [];
   const unmatched: Array<{ title: string; link: string }> = [];
   const seenOffers = new Set<string>();
@@ -87,13 +158,13 @@ function buildClaimLinkMessage(nowFree: any[], namespaceMap: Map<string, string>
     const claimUrl = `https://www.epicgames.com/id/login?noHostRedirect=true&redirectUrl=${encodeURIComponent(purchaseUrl)}&client_id=${EPIC_STORE_CLIENT_ID}`;
     const lines = [
       `本周免费游戏一键领取（${matched.map(g => g.title).join('、')}）：`,
-      claimUrl,
+      formatUrl(claimUrl),
     ];
     if (unmatched.length > 0) {
       lines.push(
         '',
         '以下游戏暂未匹配到直领链接，可前往商店页领取：',
-        ...unmatched.map(g => `- ${g.title}：${g.link}`),
+        ...unmatched.map(g => `- ${g.title}：${formatUrl(g.link)}`),
       );
     }
     return lines.join('\n');
@@ -102,7 +173,7 @@ function buildClaimLinkMessage(nowFree: any[], namespaceMap: Map<string, string>
   if (unmatched.length === 0) return null;
   return [
     '本周免费游戏领取链接：',
-    ...unmatched.map(g => `- ${g.title}：${g.link}`),
+    ...unmatched.map(g => `- ${g.title}：${formatUrl(g.link)}`),
   ].join('\n');
 }
 
@@ -115,6 +186,174 @@ export function apply(ctx: Context, config: Config) {
   }
   // 缓存文件路径，用于保存上一次拉取的数据
   const cachePath = path.resolve(process.cwd(), 'epic_free_cache.json');
+  // 短链持久化文件路径
+  const shortLinkStorePath = path.resolve(process.cwd(), 'epic_short_links.json');
+
+  const rawPort = config.shortLinkPort;
+  const shortLinkPort = typeof rawPort === 'number' && Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535
+    ? rawPort
+    : DEFAULT_SHORT_LINK_PORT;
+  const normalizedBase = normalizeBaseUrl(config.shortLinkBaseUrl);
+
+  function pruneExpiredShortLinks(store: ShortLinkStoreData, now = Date.now()): boolean {
+    let changed = false;
+    for (const [code, record] of Object.entries(store)) {
+      if (
+        !record
+        || typeof record.url !== 'string'
+        || !isValidHttpUrl(record.url)
+        || typeof record.createdAt !== 'number'
+        || !Number.isFinite(record.createdAt)
+        || now - record.createdAt > SHORT_LINK_TTL_MS
+      ) {
+        delete store[code];
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  function saveShortLinkStore(store: ShortLinkStoreData) {
+    try {
+      fs.writeFileSync(shortLinkStorePath, JSON.stringify(store, null, 2), 'utf-8');
+    } catch (err) {
+      logger.error('写入短链映射文件失败:', err);
+    }
+  }
+
+  function loadShortLinkStore(): ShortLinkStoreData {
+    if (!fs.existsSync(shortLinkStorePath)) return {};
+    try {
+      const content = fs.readFileSync(shortLinkStorePath, 'utf-8');
+      const parsed = JSON.parse(content);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return {};
+      }
+      const now = Date.now();
+      const cleaned: ShortLinkStoreData = {};
+      let dirty = false;
+      for (const [code, record] of Object.entries(parsed)) {
+        const rec = record as Partial<ShortLinkRecord> | null;
+        if (
+          /^\d{6}$/.test(code)
+          && rec
+          && typeof rec.url === 'string'
+          && isValidHttpUrl(rec.url)
+          && typeof rec.createdAt === 'number'
+          && Number.isFinite(rec.createdAt)
+          && now - rec.createdAt <= SHORT_LINK_TTL_MS
+        ) {
+          cleaned[code] = { url: rec.url, createdAt: rec.createdAt };
+        } else {
+          dirty = true;
+        }
+      }
+      if (dirty) {
+        saveShortLinkStore(cleaned);
+      }
+      return cleaned;
+    } catch (err) {
+      logger.warn('读取短链映射文件失败，将使用空映射:', err);
+      return {};
+    }
+  }
+
+  let shortLinkStore: ShortLinkStoreData = config.shortLinkEnabled ? loadShortLinkStore() : {};
+  let shortLinkServer: http.Server | null = null;
+  let shortLinkServerReady = false;
+  let shortLinkStartPromise: Promise<boolean> | null = null;
+
+  function createOrReuseShortUrl(targetUrl: string): string {
+    if (!normalizedBase || !isValidHttpUrl(targetUrl)) return targetUrl;
+    const now = Date.now();
+    pruneExpiredShortLinks(shortLinkStore, now);
+
+    for (const [code, record] of Object.entries(shortLinkStore)) {
+      if (record.url === targetUrl) {
+        record.createdAt = now;
+        saveShortLinkStore(shortLinkStore);
+        return `${normalizedBase.baseUrl}/${code}`;
+      }
+    }
+
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const code = crypto.randomInt(100000, 1000000).toString();
+      if (!Object.prototype.hasOwnProperty.call(shortLinkStore, code)) {
+        shortLinkStore[code] = { url: targetUrl, createdAt: now };
+        saveShortLinkStore(shortLinkStore);
+        return `${normalizedBase.baseUrl}/${code}`;
+      }
+    }
+
+    logger.warn('生成 6 位数字短码重试次数耗尽，将降级使用原始链接。');
+    return targetUrl;
+  }
+
+  if (config.shortLinkEnabled) {
+    if (!normalizedBase) {
+      logger.warn('已启用短链服务，但未配置有效的 shortLinkBaseUrl，发送链接时将降级为原始链接。');
+    }
+
+    const notFoundHtml = '<!DOCTYPE html><html><head><meta charset="utf-8"><title>404 - 短链不存在或已过期</title></head><body style="font-family:sans-serif;padding:40px;text-align:center;color:#333;"><h2>404 - 短链不存在或已过期</h2><p>该 Epic 游戏领取短链无效或已超过 14 天有效期。</p></body></html>';
+
+    shortLinkServer = http.createServer((req, res) => {
+      const method = (req.method || 'GET').toUpperCase();
+      if (method !== 'GET' && method !== 'HEAD') {
+        res.writeHead(405, { Allow: 'GET, HEAD', 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Method Not Allowed');
+        return;
+      }
+
+      const code = extractNumericCode(req.url, normalizedBase?.basePath ?? '');
+      const record = code ? shortLinkStore[code] : undefined;
+      if (code && record) {
+        const now = Date.now();
+        if (now - record.createdAt > SHORT_LINK_TTL_MS || !isValidHttpUrl(record.url)) {
+          delete shortLinkStore[code];
+          saveShortLinkStore(shortLinkStore);
+        } else {
+          res.writeHead(302, { Location: record.url, 'Cache-Control': 'no-store' });
+          res.end();
+          return;
+        }
+      }
+
+      res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      if (method === 'HEAD') {
+        res.end();
+      } else {
+        res.end(notFoundHtml);
+      }
+    });
+
+    shortLinkStartPromise = new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (ok: boolean) => {
+        if (!settled) {
+          settled = true;
+          resolve(ok);
+        }
+      };
+      shortLinkServer!.on('error', (err) => {
+        shortLinkServerReady = false;
+        logger.error(`短链服务监听端口 ${shortLinkPort} 失败，将降级发送原始链接:`, err);
+        finish(false);
+      });
+      shortLinkServer!.listen(shortLinkPort, '0.0.0.0', () => {
+        shortLinkServerReady = true;
+        logger.info(`短链服务已启动，监听 0.0.0.0:${shortLinkPort}`);
+        finish(true);
+      });
+    });
+
+    (ctx as any).on?.('dispose', () => {
+      shortLinkServerReady = false;
+      if (shortLinkServer) {
+        shortLinkServer.close();
+        shortLinkServer = null;
+      }
+    });
+  }
 
   // 构建合并后的 HTML 模板函数
   function buildHtml(nowFree: any[], upcoming: any[]): string {
@@ -234,8 +473,16 @@ export function apply(ctx: Context, config: Config) {
 
     let claimLinkMessage: string | null = null;
     if (config.sendClaimLink && nowFree.length > 0) {
+      if (shortLinkStartPromise) {
+        await shortLinkStartPromise;
+      }
       const namespaceMap = await fetchEpicNamespaceMap();
-      claimLinkMessage = buildClaimLinkMessage(nowFree, namespaceMap);
+      const canUseShortLink = Boolean(config.shortLinkEnabled && shortLinkServerReady && normalizedBase);
+      claimLinkMessage = buildClaimLinkMessage(
+        nowFree,
+        namespaceMap,
+        canUseShortLink ? createOrReuseShortUrl : undefined,
+      );
     }
 
     // 如果有 session，直接回复；否则推送到配置的群

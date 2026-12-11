@@ -1,7 +1,7 @@
 {
   "name": "koishi-plugin-weekly-epic-freegame",
   "description": "通过Github 60sAPI获取每周免费游戏，并推送到指定q群，可以自定义api、通知时间",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "contributors": [
     "xxmod <xxmod@qq.com>"
   ],
