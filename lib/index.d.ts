@@ -16,6 +16,8 @@ export interface Config {
     cronTime: string;
     /** 推送的QQ群号列表 */
     groupIds: string[];
+    /** 是否发送免费游戏一键领取链接 */
+    sendClaimLink?: boolean;
 }
 export declare const schema: Schema<Config>;
 export declare function apply(ctx: Context, config: Config): void;

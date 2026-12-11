@@ -1,4 +1,4 @@
-import { Context, Schema } from 'koishi';
+import { Context, Schema, h } from 'koishi';
 
 declare module 'koishi' {
   interface Context {
@@ -16,6 +16,9 @@ import * as path from 'path';
 export const name = 'koishi-plugin-weekly-epic-freegame';
 export const using = ['cron', 'puppeteer'] as const;
 
+const EPIC_PROMOTIONS_API = 'https://store-site-backend-static-ipv4.ak.epicgames.com/freeGamesPromotions?locale=zh-CN&country=CN&allowCountries=CN';
+const EPIC_STORE_CLIENT_ID = '875a3b57d3a640a6b7f9b4e883463ab4';
+
 export interface Config {
   /** Epic 免费游戏 API 地址 */
   apiUrl: string;
@@ -23,12 +26,17 @@ export interface Config {
   cronTime: string;
   /** 推送的QQ群号列表 */
   groupIds: string[];
+  /** 是否发送免费游戏一键领取链接 */
+  sendClaimLink?: boolean;
 }
 
 export const schema: Schema<Config> = Schema.object({
   apiUrl: Schema.string().description('Epic 免费游戏 API 地址，60sapi官方提供的api地址为https://60s.viki.moe/v2/epic').required(),
   cronTime: Schema.string().description('每日任务执行时间,Crontab 表达式').required(),
   groupIds: Schema.array(Schema.string().description('QQ群号')).description('接收推送的QQ群号列表').required(),
+  sendClaimLink: Schema.boolean()
+    .default(false)
+    .description('是否在发送图片后额外发送现在免费游戏的一键领取链接（需请求 Epic 官方接口获取 namespace，失败时降级为商店页链接）'),
 }).description('Epic 每周免费游戏推送插件配置');
 
 function escapeHtml(text: unknown): string {
@@ -42,6 +50,60 @@ function escapeHtml(text: unknown): string {
 
 function formatFreeTime(timeStr?: string): string {
   return timeStr ? String(timeStr).replace(/:00$/, '') : '';
+}
+
+function isValidHttpUrl(url: unknown): url is string {
+  if (typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  return /^https?:\/\//i.test(trimmed) && !trimmed.endsWith('/[]');
+}
+
+function buildClaimLinkMessage(nowFree: any[], namespaceMap: Map<string, string>): string | null {
+  if (!nowFree.length) return null;
+
+  const matched: Array<{ title: string; id: string; namespace: string }> = [];
+  const unmatched: Array<{ title: string; link: string }> = [];
+  const seenOffers = new Set<string>();
+
+  for (const item of nowFree) {
+    const id = typeof item?.id === 'string' ? item.id.trim() : '';
+    const title = typeof item?.title === 'string' && item.title.trim() ? item.title.trim() : id || '未知游戏';
+    const namespace = id ? namespaceMap.get(id) : undefined;
+
+    if (id && namespace) {
+      const offerKey = `${namespace}-${id}`;
+      if (!seenOffers.has(offerKey)) {
+        seenOffers.add(offerKey);
+        matched.push({ title, id, namespace });
+      }
+    } else if (isValidHttpUrl(item?.link)) {
+      unmatched.push({ title, link: item.link.trim() });
+    }
+  }
+
+  if (matched.length > 0) {
+    const offersQuery = matched.map(g => `offers=1-${g.namespace}-${g.id}`).join('&');
+    const purchaseUrl = `https://www.epicgames.com/store/purchase?highlightColor=0078f2&${offersQuery}&orderId&purchaseToken&showNavigation=true`;
+    const claimUrl = `https://www.epicgames.com/id/login?noHostRedirect=true&redirectUrl=${encodeURIComponent(purchaseUrl)}&client_id=${EPIC_STORE_CLIENT_ID}`;
+    const lines = [
+      `本周免费游戏一键领取（${matched.map(g => g.title).join('、')}）：`,
+      claimUrl,
+    ];
+    if (unmatched.length > 0) {
+      lines.push(
+        '',
+        '以下游戏暂未匹配到直领链接，可前往商店页领取：',
+        ...unmatched.map(g => `- ${g.title}：${g.link}`),
+      );
+    }
+    return lines.join('\n');
+  }
+
+  if (unmatched.length === 0) return null;
+  return [
+    '本周免费游戏领取链接：',
+    ...unmatched.map(g => `- ${g.title}：${g.link}`),
+  ].join('\n');
 }
 
 export function apply(ctx: Context, config: Config) {
@@ -136,6 +198,25 @@ export function apply(ctx: Context, config: Config) {
     }
   }
 
+  // 请求 Epic 官方接口获取游戏 id -> namespace 映射
+  async function fetchEpicNamespaceMap(): Promise<Map<string, string>> {
+    const namespaceMap = new Map<string, string>();
+    try {
+      const response = await axios.get(EPIC_PROMOTIONS_API, { timeout: 10000 });
+      const elements = response.data?.data?.Catalog?.searchStore?.elements;
+      if (Array.isArray(elements)) {
+        for (const el of elements) {
+          if (typeof el?.id === 'string' && typeof el?.namespace === 'string' && el.id && el.namespace) {
+            namespaceMap.set(el.id, el.namespace);
+          }
+        }
+      }
+    } catch (error) {
+      logger.warn('获取 Epic 官方 namespace 失败，将降级为商店页链接:', error);
+    }
+    return namespaceMap;
+  }
+
   // 发送游戏信息的核心逻辑
   async function sendGames(games: any[], session?: any) {
     // 按是否当前免费分类
@@ -151,15 +232,27 @@ export function apply(ctx: Context, config: Config) {
     const html = buildHtml(nowFree, upcoming);
     const image = await ctx.puppeteer.render(html);
 
+    let claimLinkMessage: string | null = null;
+    if (config.sendClaimLink && nowFree.length > 0) {
+      const namespaceMap = await fetchEpicNamespaceMap();
+      claimLinkMessage = buildClaimLinkMessage(nowFree, namespaceMap);
+    }
+
     // 如果有 session，直接回复；否则推送到配置的群
     if (session) {
       await session.send(image);
+      if (claimLinkMessage) {
+        await session.send(h.text(claimLinkMessage));
+      }
     } else if (targetGroups.length) {
       // 推送到指定 QQ 群
       for (const bot of ctx.bots) {
         try {
           for (const groupId of targetGroups) {
             await bot.sendMessage(groupId, image);
+            if (claimLinkMessage) {
+              await bot.sendMessage(groupId, h.text(claimLinkMessage));
+            }
           }
         } catch (err) {
           logger.error('发送图片消息失败:', err);
