@@ -124,12 +124,12 @@ function extractNumericCode(reqUrl: string | undefined, basePath: string): strin
   return null;
 }
 
-function buildClaimLinkMessage(
+function buildClaimLinkMessages(
   nowFree: any[],
   namespaceMap: Map<string, string>,
   shortenUrl?: (url: string) => string,
-): string | null {
-  if (!nowFree.length) return null;
+): string[] {
+  if (!nowFree.length) return [];
 
   const formatUrl = shortenUrl ?? ((url: string) => url);
   const matched: Array<{ title: string; id: string; namespace: string }> = [];
@@ -156,25 +156,24 @@ function buildClaimLinkMessage(
     const offersQuery = matched.map(g => `offers=1-${g.namespace}-${g.id}`).join('&');
     const purchaseUrl = `https://www.epicgames.com/store/purchase?highlightColor=0078f2&${offersQuery}&orderId&purchaseToken&showNavigation=true`;
     const claimUrl = `https://www.epicgames.com/id/login?noHostRedirect=true&redirectUrl=${encodeURIComponent(purchaseUrl)}&client_id=${EPIC_STORE_CLIENT_ID}`;
-    const lines = [
+    const messages = [
       `本周免费游戏一键领取（${matched.map(g => g.title).join('、')}）：`,
       formatUrl(claimUrl),
     ];
     if (unmatched.length > 0) {
-      lines.push(
-        '',
+      messages.push([
         '以下游戏暂未匹配到直领链接，可前往商店页领取：',
         ...unmatched.map(g => `- ${g.title}：${formatUrl(g.link)}`),
-      );
+      ].join('\n'));
     }
-    return lines.join('\n');
+    return messages;
   }
 
-  if (unmatched.length === 0) return null;
-  return [
+  if (unmatched.length === 0) return [];
+  return [[
     '本周免费游戏领取链接：',
     ...unmatched.map(g => `- ${g.title}：${formatUrl(g.link)}`),
-  ].join('\n');
+  ].join('\n')];
 }
 
 export function apply(ctx: Context, config: Config) {
@@ -471,14 +470,14 @@ export function apply(ctx: Context, config: Config) {
     const html = buildHtml(nowFree, upcoming);
     const image = await ctx.puppeteer.render(html);
 
-    let claimLinkMessage: string | null = null;
+    let claimLinkMessages: string[] = [];
     if (config.sendClaimLink && nowFree.length > 0) {
       if (shortLinkStartPromise) {
         await shortLinkStartPromise;
       }
       const namespaceMap = await fetchEpicNamespaceMap();
       const canUseShortLink = Boolean(config.shortLinkEnabled && shortLinkServerReady && normalizedBase);
-      claimLinkMessage = buildClaimLinkMessage(
+      claimLinkMessages = buildClaimLinkMessages(
         nowFree,
         namespaceMap,
         canUseShortLink ? createOrReuseShortUrl : undefined,
@@ -488,8 +487,8 @@ export function apply(ctx: Context, config: Config) {
     // 如果有 session，直接回复；否则推送到配置的群
     if (session) {
       await session.send(image);
-      if (claimLinkMessage) {
-        await session.send(h.text(claimLinkMessage));
+      for (const msg of claimLinkMessages) {
+        await session.send(h.text(msg));
       }
     } else if (targetGroups.length) {
       // 推送到指定 QQ 群
@@ -497,8 +496,8 @@ export function apply(ctx: Context, config: Config) {
         try {
           for (const groupId of targetGroups) {
             await bot.sendMessage(groupId, image);
-            if (claimLinkMessage) {
-              await bot.sendMessage(groupId, h.text(claimLinkMessage));
+            for (const msg of claimLinkMessages) {
+              await bot.sendMessage(groupId, h.text(msg));
             }
           }
         } catch (err) {
